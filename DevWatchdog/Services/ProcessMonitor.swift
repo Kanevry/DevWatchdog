@@ -343,12 +343,30 @@ class ProcessMonitor: ObservableObject {
         await handleAutoKill(zombies: zombies, config: config)
     }
 
-    func killProcess(_ process: DevProcess) {
-        let result = terminator.terminate(
+    /// PID and start time identify the process. `processName` is only a label
+    /// ("vitest (fork worker)") while the kernel says "node", so it must not be compared.
+    /// Without a start time a reused PID could hit a stranger, so nothing is killed.
+    private func terminate(_ process: DevProcess) -> KillResult {
+        guard let start = process.startTimestamp, start > 0 else { return .failed(errno: EPERM) }
+        return terminator.terminate(pid: process.pid, expectedStart: start, expectedComm: nil)
+    }
+
+    /// Terminates and logs what really happened. Returns false if the kill failed.
+    private func terminateAndLog(_ process: DevProcess, message: String, killReason: KillReason?) -> Bool {
+        let result = terminate(process)
+        let killed = result == .success || result == .alreadyDead
+        sessionLog.log(
+            killed ? .kill : .error,
+            killed ? message : "Kill failed: \(process.processName)",
             pid: process.pid,
-            expectedStart: process.startTimestamp ?? 0,
-            expectedComm: process.processName
+            processName: process.processName,
+            killReason: killed ? killReason : nil
         )
+        return killed
+    }
+
+    func killProcess(_ process: DevProcess) {
+        let result = terminate(process)
         switch result {
         case .success, .alreadyDead:
             zombieProcesses.removeAll { $0.id == process.id }
@@ -546,25 +564,17 @@ class ProcessMonitor: ObservableObject {
     }
 
     func killAllZombies() {
-        let memoryMB = zombieProcesses.reduce(0.0) { $0 + $1.memoryMB }
-        let count = zombieProcesses.count
-
-        for process in zombieProcesses {
-            _ = terminator.terminate(
-                pid: process.pid,
-                expectedStart: process.startTimestamp ?? 0,
-                expectedComm: process.processName
-            )
-            let reason = config.map { inferKillReason(for: process, config: $0) }
-            sessionLog.log(
-                .kill,
-                "Batch-killed \(process.processName)",
-                pid: process.pid,
-                processName: process.processName,
-                killReason: reason
+        let killed = zombieProcesses.filter { process in
+            terminateAndLog(
+                process,
+                message: "Batch-killed \(process.processName)",
+                killReason: config.map { inferKillReason(for: process, config: $0) }
             )
         }
-        zombieProcesses.removeAll()
+        let memoryMB = killed.reduce(0.0) { $0 + $1.memoryMB }
+        let count = killed.count
+        let killedPIDs = Set(killed.map(\.pid))
+        zombieProcesses.removeAll { killedPIDs.contains($0.pid) }
         pendingKills.removeAll()
         notifiedZombiePIDs.removeAll()
 
@@ -593,28 +603,21 @@ class ProcessMonitor: ObservableObject {
     /// "safe vs. active" split so a user can end only the idle processes
     /// in one click while leaving their running test/build untouched.
     func killSuspects(_ targets: [DevProcess]) {
-        let memoryMB = targets.reduce(0.0) { $0 + $1.memoryMB }
-        let count = targets.count
-        let targetPIDs = Set(targets.map(\.pid))
-
-        for process in targets {
-            _ = terminator.terminate(
-                pid: process.pid,
-                expectedStart: process.startTimestamp ?? 0,
-                expectedComm: process.processName
-            )
-            let reason = config.map { inferKillReason(for: process, config: $0, allowEmergencyPromotion: true) }
-            sessionLog.log(
-                .kill,
-                "Batch-killed suspect \(process.processName)",
-                pid: process.pid,
-                processName: process.processName,
-                killReason: reason
+        let killed = targets.filter { process in
+            terminateAndLog(
+                process,
+                message: "Batch-killed suspect \(process.processName)",
+                killReason: config.map {
+                    inferKillReason(for: process, config: $0, allowEmergencyPromotion: true)
+                }
             )
         }
-        suspectProcesses.removeAll { targetPIDs.contains($0.pid) }
+        let memoryMB = killed.reduce(0.0) { $0 + $1.memoryMB }
+        let count = killed.count
+        let killedPIDs = Set(killed.map(\.pid))
+        suspectProcesses.removeAll { killedPIDs.contains($0.pid) }
         allProcesses.removeAll { p in
-            targetPIDs.contains(p.pid)
+            killedPIDs.contains(p.pid)
                 && !zombieProcesses.contains(where: { $0.id == p.id })
                 && !whitelistedProcesses.contains(where: { $0.id == p.id })
         }
@@ -942,22 +945,15 @@ class ProcessMonitor: ObservableObject {
                 // Evaluate against the *current* effective grace, not the one
                 // snapshotted at first-seen time.
                 if now.timeIntervalSince(entry.firstSeen) >= graceNow {
-                    _ = terminator.terminate(
-                        pid: zombie.pid,
-                        expectedStart: zombie.startTimestamp ?? 0,
-                        expectedComm: zombie.processName
-                    )
                     pendingKills.removeValue(forKey: zombie.pid)
+                    guard terminateAndLog(
+                        zombie,
+                        message: "Auto-killed zombie \(zombie.processName) (\(String(format: "%.0f", zombie.memoryMB)) MB)",
+                        killReason: inferKillReason(for: zombie, config: config)
+                    ) else { continue } // still listed, tried again after the next grace period
                     notifiedZombiePIDs.remove(zombie.pid)
                     killedCount += 1
                     freedMemory += zombie.memoryMB
-                    sessionLog.log(
-                        .kill,
-                        "Auto-killed zombie \(zombie.processName) (\(String(format: "%.0f", zombie.memoryMB)) MB)",
-                        pid: zombie.pid,
-                        processName: zombie.processName,
-                        killReason: inferKillReason(for: zombie, config: config)
-                    )
                     if emergencyState == .emergency {
                         emergencyKillCount += 1
                         emergencyFreedMemoryMB += zombie.memoryMB
