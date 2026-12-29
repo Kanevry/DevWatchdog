@@ -9,7 +9,8 @@ final class PanicActionTests: XCTestCase {
     private func makeProcess(
         pid: Int32,
         cpu: Double = 10,
-        rssMB: Double = 100
+        rssMB: Double = 100,
+        startTimestamp: Int64? = 1
     ) -> DevProcess {
         DevProcess(
             id: pid,
@@ -21,7 +22,8 @@ final class PanicActionTests: XCTestCase {
             startTime: Date().addingTimeInterval(-600),
             parentPID: 1,
             isOrphan: true,
-            state: .running
+            state: .running,
+            startTimestamp: startTimestamp
         )
     }
 
@@ -145,5 +147,66 @@ final class PanicActionTests: XCTestCase {
     func testSummaryBodyEmptyHardKill() {
         let body = PanicAction.summaryBody(for: .empty)
         XCTAssertTrue(body.contains("Keine"))
+    }
+
+    // MARK: - Kill results
+
+    /// The label "vitest (fork worker)" never equals the kernel's process name.
+    /// Comparing the two aborted every kill of a Node.js process.
+    func testKillWorksWhenLabelDiffersFromKernelName() throws {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        proc.arguments = ["30"]
+        try proc.run()
+        defer { if proc.isRunning { proc.terminate() } }
+        let pid = proc.processIdentifier
+        let info = try XCTUnwrap(ProcPIDInfo.lookup(pid: pid))
+
+        let monitor = ProcessMonitor(pressureSource: FakeSystemPressureSource(), terminator: ProcessKiller())
+        let suspect = DevProcess(
+            id: pid, user: "tester", cpuPercent: 0, memPercent: 0, rss: 1024,
+            command: "node /p/node_modules/vitest/dist/chunks/forks.js",
+            startTime: nil, parentPID: 1, isOrphan: true, startTimestamp: info.startTvSec
+        )
+        XCTAssertEqual(suspect.processName, "vitest (fork worker)")
+
+        monitor.suspectProcesses = [suspect]
+        monitor.killAllSuspects()
+        // Read before waiting: the log may load older entries from disk meanwhile.
+        let kinds = monitor.sessionLog.entries.map(\.kind)
+
+        proc.waitUntilExit()
+        XCTAssertEqual(proc.terminationReason, .uncaughtSignal)
+        XCTAssertTrue(monitor.suspectProcesses.isEmpty)
+        XCTAssertEqual(kinds, [.kill])
+    }
+
+    /// Without a start time nobody can tell whether the PID still belongs to this process.
+    func testProcessWithoutStartTimeIsNeverKilled() {
+        let (_, monitor, terminator, _) = makeSetup(softKillPreferred: false)
+        let unknown = makeProcess(pid: 301, startTimestamp: nil)
+        let zero = makeProcess(pid: 302, startTimestamp: 0)
+        monitor.zombieProcesses = [unknown, zero]
+
+        monitor.killProcess(unknown)
+        monitor.killAllZombies()
+
+        XCTAssertTrue(terminator.calls.isEmpty)
+        XCTAssertEqual(monitor.zombieProcesses.map(\.pid), [301, 302])
+    }
+
+    /// A kill that did not happen must not be reported as one.
+    func testFailedBatchKillKeepsProcessesAndLogsError() {
+        let (_, monitor, terminator, _) = makeSetup(softKillPreferred: false)
+        terminator.terminateResult = .permissionDenied
+        monitor.zombieProcesses = [makeProcess(pid: 101)]
+        monitor.suspectProcesses = [makeProcess(pid: 201)]
+
+        monitor.killAllZombies()
+        monitor.killAllSuspects()
+
+        XCTAssertEqual(monitor.zombieProcesses.map(\.pid), [101])
+        XCTAssertEqual(monitor.suspectProcesses.map(\.pid), [201])
+        XCTAssertEqual(monitor.sessionLog.entries.map(\.kind), [.error, .error])
     }
 }
