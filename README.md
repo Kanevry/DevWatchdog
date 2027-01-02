@@ -1,5 +1,3 @@
-> **Known issue:** Under heavy load, DevWatchdog can terminate developer processes you are still using, and unsaved work can be lost. Turning off Emergency Mode does not prevent this. Please turn off "Beim Login starten" (launch at login) in the settings, quit the app, and do not start it or run its tests. A fix is in progress.
-
 <p align="center">
   <img src="docs/app-icon.png" alt="DevWatchdog Logo" width="128" />
 </p>
