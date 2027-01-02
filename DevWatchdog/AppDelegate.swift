@@ -46,6 +46,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pending = bootstrap
     }
 
+    /// Whether this launch may watch, freeze and kill real processes.
+    ///
+    /// Unit tests are hosted by this app, so a test run launches it for real. Tests use the
+    /// Debug configuration, so a Debug build stays passive unless it is started with
+    /// `--watch-processes`. The XCTest checks also cover tests of a Release build.
+    static let mayWatchProcesses: Bool = {
+        if NSClassFromString("XCTestCase") != nil { return false }
+        if ProcessInfo.processInfo.environment.keys.contains(where: { $0.hasPrefix("XCTest") }) { return false }
+        #if DEBUG
+        return ProcessInfo.processInfo.arguments.contains("--watch-processes")
+        #else
+        return true
+        #endif
+    }()
+
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var terminationObserver: NSObjectProtocol?
@@ -79,6 +94,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         bootstrapLogger(config: boot.config)
+
+        // A test run must never watch, freeze or kill the developer's own processes.
+        guard Self.mayWatchProcesses else { return }
 
         // Kick off the scan loop + pressure observation.
         boot.monitor.start(config: boot.config)

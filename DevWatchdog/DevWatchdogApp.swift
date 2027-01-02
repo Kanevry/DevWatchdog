@@ -23,7 +23,10 @@ struct DevWatchdogApp: App {
     @MainActor
     init() {
         let pressure = SystemPressureMonitor()
-        let monitor = ProcessMonitor(pressureSource: pressure)
+        let monitor = ProcessMonitor(
+            pressureSource: pressure,
+            terminator: AppDelegate.mayWatchProcesses ? ProcessKiller() : InertTerminator()
+        )
         let cfg = WatchdogConfig()
         _pressureMonitor = StateObject(wrappedValue: pressure)
         _processMonitor = StateObject(wrappedValue: monitor)

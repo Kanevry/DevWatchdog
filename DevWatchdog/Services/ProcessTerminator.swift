@@ -37,6 +37,18 @@ extension ProcessTerminator {
     }
 }
 
+// MARK: - Passive launches
+
+/// Never sends a signal. The app uses it while it hosts unit tests or runs passively,
+/// see ``AppDelegate/mayWatchProcesses``.
+struct InertTerminator: ProcessTerminator {
+    func terminate(pid: Int32) -> KillResult { .permissionDenied }
+    func forceKill(pid: Int32) {}
+    func isProcessAlive(_ pid: Int32) -> Bool { false }
+    func throttle(pid: Int32) -> KillResult { .permissionDenied }
+    func resume(pid: Int32) -> KillResult { .permissionDenied }
+}
+
 // MARK: - ProcessKiller adoption
 
 extension ProcessKiller: ProcessTerminator {

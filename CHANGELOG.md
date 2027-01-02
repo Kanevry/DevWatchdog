@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- Ein Testlauf startet den Wächter und den Panic-Hotkey nicht mehr mit. Vorher
+  konnte er echte Prozesse beenden. Ein Debug-Build überwacht deshalb nur noch,
+  wenn er mit `--watch-processes` gestartet wird.
+
 ## [3.3.0] - 2026-04-22
 
 ### Added

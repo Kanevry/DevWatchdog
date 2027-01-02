@@ -30,6 +30,10 @@ final class ProcessMonitorEmergencyFlowTests: XCTestCase {
 
     // MARK: - Tests
 
+    func testHostAppMayNotWatchProcessesDuringTests() {
+        XCTAssertFalse(AppDelegate.mayWatchProcesses, "Otherwise this test run watches and kills real processes")
+    }
+
     func testNormalSnapshotYieldsNormalState() async {
         let (monitor, fake, _, config) = makeMonitor()
         monitor.start(config: config)

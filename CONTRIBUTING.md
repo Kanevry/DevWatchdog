@@ -19,6 +19,10 @@ open DevWatchdog.xcodeproj
 
 Press `Cmd+R` to build and run. The app will appear in your menu bar.
 
+A Debug build does not watch any processes, because unit tests launch the app as well. To try the
+real thing, add `--watch-processes` under Product > Scheme > Edit Scheme > Run > Arguments. It will
+then terminate real processes on your Mac.
+
 ## What to Contribute
 
 ### Easy Wins
