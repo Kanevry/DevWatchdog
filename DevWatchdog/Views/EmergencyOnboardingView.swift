@@ -42,14 +42,15 @@ struct EmergencyOnboardingView: View {
                 title: "Wie du ihn pausierst",
                 bullets: [
                     "Einstellungen → Emergency → \"Emergency Mode aktiviert\" ausschalten",
-                    "Oder Panic-Hotkey einmal nutzen → Dry-Run-Mode"
+                    "Der Panic-Hotkey pausiert nicht: Er greift sofort ein und beendet Prozesse ohne Rückfrage"
                 ]
             )
 
             section(
-                title: "Alles kann rückgängig gemacht werden",
+                title: "Was sich rückgängig machen lässt",
                 bullets: [
                     "Soft-Kill (SIGSTOP) friert Prozesse ein — \"Fortsetzen\" reaktiviert",
+                    "Beendete Prozesse kommen nicht zurück",
                     "Session-Log zeigt alle Aktionen"
                 ]
             )

@@ -2,7 +2,7 @@ import Foundation
 @preconcurrency import UserNotifications
 
 @MainActor
-final class NotificationService {
+class NotificationService {
     private let center = UNUserNotificationCenter.current()
     private var authorizationStatus: UNAuthorizationStatus = .notDetermined
 

@@ -9,30 +9,39 @@ enum KillResult: Sendable, Equatable {
 }
 
 final class ProcessKiller: Sendable {
-    /// Kill a process. First sends SIGTERM, waits 5 seconds, then SIGKILL if still alive.
-    func kill(pid: Int32) -> KillResult {
-        // First try SIGTERM (graceful)
-        let termResult = Foundation.kill(pid, SIGTERM)
-        if termResult != 0 {
-            let err = errno
-            if err == ESRCH { return .alreadyDead }
-            if err == EPERM { return .permissionDenied }
-            return .failed(errno: err)
-        }
+    typealias Scheduler = @Sendable (TimeInterval, @escaping @Sendable () -> Void) -> Void
 
-        // Check after 5 seconds if still alive, then SIGKILL
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [self] in
-            if self.isProcessAlive(pid) {
-                Foundation.kill(pid, SIGKILL)
-            }
+    private let escalationDelay: TimeInterval
+    private let sendSignal: @Sendable (Int32, Int32) -> Int32
+    private let isAlive: @Sendable (Int32) -> Bool
+    private let verifyIdentity: @Sendable (Int32, Int64, String?) -> Bool
+    private let schedule: Scheduler
+
+    init(
+        escalationDelay: TimeInterval = 5,
+        sendSignal: @escaping @Sendable (Int32, Int32) -> Int32 = { Foundation.kill($0, $1) },
+        isAlive: @escaping @Sendable (Int32) -> Bool = { Foundation.kill($0, 0) == 0 },
+        verifyIdentity: @escaping @Sendable (Int32, Int64, String?) -> Bool = {
+            ProcPIDInfo.verifyIdentity(pid: $0, expectedStart: $1, expectedComm: $2)
+        },
+        schedule: @escaping Scheduler = { delay, work in
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
         }
-        return .success
+    ) {
+        self.escalationDelay = escalationDelay
+        self.sendSignal = sendSignal
+        self.isAlive = isAlive
+        self.verifyIdentity = verifyIdentity
+        self.schedule = schedule
     }
 
-    /// Kill a process after verifying PID identity (prevents PID-reuse accidents).
-    /// When `expectedStart` is 0, identity check is skipped (equivalent to plain `kill`).
+    /// Without a baseline only SIGTERM is safe.
+    func kill(pid: Int32) -> KillResult {
+        kill(pid: pid, expectedStart: 0, expectedComm: nil)
+    }
+
     func kill(pid: Int32, expectedStart: Int64, expectedComm: String?) -> KillResult {
-        guard ProcPIDInfo.verifyIdentity(pid: pid, expectedStart: expectedStart, expectedComm: expectedComm) else {
+        guard verifyIdentity(pid, expectedStart, expectedComm) else {
             DWLogger.shared.log(
                 "PID-reuse detected — aborted kill of \(pid) (expectedStart=\(expectedStart), comm=\(expectedComm ?? "?"))",
                 category: .killer,
@@ -41,18 +50,41 @@ final class ProcessKiller: Sendable {
             )
             return .failed(errno: EPERM)
         }
-        return kill(pid: pid)
+
+        // First try SIGTERM (graceful)
+        let termResult = sendSignal(pid, SIGTERM)
+        if termResult != 0 {
+            let err = errno
+            if err == ESRCH { return .alreadyDead }
+            if err == EPERM { return .permissionDenied }
+            return .failed(errno: err)
+        }
+
+        schedule(escalationDelay) { [self] in
+            // verifyIdentity accepts a missing baseline for SIGTERM only.
+            guard expectedStart > 0, isProcessAlive(pid),
+                  verifyIdentity(pid, expectedStart, expectedComm) else {
+                DWLogger.shared.log(
+                    "Skipped SIGKILL for PID \(pid): live identity unconfirmed (expectedStart=\(expectedStart))",
+                    category: .killer,
+                    level: .info,
+                    pid: pid
+                )
+                return
+            }
+            _ = sendSignal(pid, SIGKILL)
+        }
+        return .success
     }
 
     /// Force kill immediately with SIGKILL (no grace period)
     func forceKill(pid: Int32) {
-        Foundation.kill(pid, SIGKILL)
+        _ = sendSignal(pid, SIGKILL)
     }
 
     /// Check if a process is still running
     func isProcessAlive(_ pid: Int32) -> Bool {
-        // kill with signal 0 checks existence without sending a signal
-        return Foundation.kill(pid, 0) == 0
+        isAlive(pid)
     }
 
     /// Freeze a process without killing it: renice to +20 (lowest priority) and SIGSTOP.
@@ -62,7 +94,7 @@ final class ProcessKiller: Sendable {
         // and SIGSTOP still matters more than priority).
         _ = Darwin.setpriority(PRIO_PROCESS, UInt32(bitPattern: pid), 20)
 
-        let result = Foundation.kill(pid, SIGSTOP)
+        let result = sendSignal(pid, SIGSTOP)
         if result != 0 {
             let err = errno
             if err == ESRCH { return .alreadyDead }
@@ -74,7 +106,7 @@ final class ProcessKiller: Sendable {
 
     /// Resume a previously throttled/stopped process via SIGCONT.
     func resume(pid: Int32) -> KillResult {
-        let result = Foundation.kill(pid, SIGCONT)
+        let result = sendSignal(pid, SIGCONT)
         if result != 0 {
             let err = errno
             if err == ESRCH { return .alreadyDead }

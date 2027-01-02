@@ -8,9 +8,23 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **Der Ausschalter für den Emergency Mode wirkt jetzt ganz.** Bisher änderte er
+  nur Abstand und Wartezeit. Bei hoher Last konnte DevWatchdog auch im
+  ausgeschalteten Zustand bis zu drei auffällige Prozesse zusätzlich beenden.
+  Ausschalten mitten im Notfall beendet ihn sofort, das Protokoll zeigt es an.
+  Hat ein Prozess SIGTERM schon bekommen, folgt nach fünf Sekunden trotzdem
+  SIGKILL, falls er noch läuft.
+- **SIGKILL trifft nur noch den richtigen Prozess.** Vor dem harten Ende wird die
+  Startzeit noch einmal verglichen. Ist sie unbekannt, bleibt es bei SIGTERM,
+  ein solcher Prozess kann also weiterlaufen.
+- Die Einführung nannte den Panic-Hotkey als Weg zum Pausieren. Er pausiert
+  nicht, er greift sofort ein. Der Text sagt das jetzt.
 - Ein Testlauf startet den Wächter und den Panic-Hotkey nicht mehr mit. Vorher
   konnte er echte Prozesse beenden. Ein Debug-Build überwacht deshalb nur noch,
   wenn er mit `--watch-processes` gestartet wird.
+
+DevWatchdog beendet weiterhin auch ohne Emergency Mode Prozesse, auf die eine
+Regel, das Waisen-Limit oder die Höchstlaufzeit zutrifft.
 
 ## [3.3.0] - 2026-04-22
 

@@ -32,17 +32,21 @@ class ProcessMonitor: ObservableObject {
     private static let maxStateTransitions = 50
 
     private var timer: Timer?
+    var scheduledScanInterval: TimeInterval? { timer?.timeInterval }
+    private let processList: (@Sendable () -> [DevProcess])?
     private var config: WatchdogConfig?
     private var cancellables = Set<AnyCancellable>()
     private let terminator: any ProcessTerminator
     private let pressureSource: any SystemPressureSource
-    private let notificationService = NotificationService()
+    private let notificationService: NotificationService
 
     /// In-memory session log — bounded ring buffer of monitor actions.
     /// Exposed so `SessionLogView` (and any future UI) can observe it directly.
     let sessionLog = SessionLog()
 
     // Emergency-mode bookkeeping
+    private var emergencySession = UUID()
+    private var emergencyPromotions: Set<Int32> = []
     private var lastHighSeenAt: Date?
     /// When the current emergency period was entered (nil when not in emergency).
     private var emergencyEnteredAt: Date?
@@ -55,8 +59,12 @@ class ProcessMonitor: ObservableObject {
 
     init(
         pressureSource: (any SystemPressureSource)? = nil,
-        terminator: (any ProcessTerminator)? = nil
+        terminator: (any ProcessTerminator)? = nil,
+        processList: (@Sendable () -> [DevProcess])? = nil,
+        notificationService: NotificationService? = nil
     ) {
+        self.processList = processList
+        self.notificationService = notificationService ?? NotificationService()
         self.pressureSource = pressureSource ?? SystemPressureMonitor()
         self.terminator = terminator ?? ProcessKiller()
     }
@@ -109,8 +117,15 @@ class ProcessMonitor: ObservableObject {
         config.$emergencyModeEnabled
             .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] _ in
-                self?.scheduleTimer()
+            .sink { [weak self] enabled in
+                guard let self else { return }
+                // @Published delivers in willSet, before config reflects the change.
+                if !enabled {
+                    self.logEmergencyTurnedOff()
+                    self.resetEmergencyState()
+                    self.withdrawEmergencyPromotions()
+                }
+                self.scheduleTimer(emergencyEnabled: enabled)
             }
             .store(in: &cancellables)
 
@@ -137,12 +152,8 @@ class ProcessMonitor: ObservableObject {
         pendingKills.removeAll()
         notifiedZombiePIDs.removeAll()
         ppidHistory.removeAll()
-        lastHighSeenAt = nil
-        emergencyEnteredAt = nil
-        emergencyKillCount = 0
-        emergencyFreedMemoryMB = 0
-        emergencyThrottledCount = 0
-        emergencyState = .normal
+        resetEmergencyState()
+        withdrawEmergencyPromotions()
         // pressureSource.stop() is async to allow main-actor-isolated impls;
         // fire-and-forget from the synchronous stop() entry point.
         Task { [pressureSource] in
@@ -164,7 +175,8 @@ class ProcessMonitor: ObservableObject {
         let useCwdProjectDetection = config?.useCwdProjectDetection ?? false
         let useSignalClassifier = config?.useSignalClassifier ?? false
         let scanStart = Date()
-        let rawProcesses = await Task.detached {
+        let rawProcesses = await Task.detached { [processList] in
+            if let processList { return processList() }
             if useLibproc {
                 return LibProcProcessEnumerator.parseProcessList(
                     excludedApps: excludedApps,
@@ -296,24 +308,9 @@ class ProcessMonitor: ObservableObject {
             // Non-orphan, normal CPU, no rule match → skip (parent alive, likely intentional)
         }
 
-        // Emergency triage: promote the three most resource-heavy suspects
-        // (by CPU·RSS score) to zombies. Point of emergency mode is to be
-        // aggressive — normally-protected warn-bucket processes get killed.
-        if emergencyState == .emergency && !suspects.isEmpty {
-            let minAge = config.emergencyMinAgeSeconds
-            let ageFilteredSuspects = suspects.filter { p in
-                // Only promote processes older than minAge.
-                // If runtime is unknown (no startTime and no startTimestamp), treat as old.
-                guard let rt = p.runtime else { return true }
-                return rt >= minAge
-            }
-            let promoted = ageFilteredSuspects
-                .sorted { emergencyScore($0) > emergencyScore($1) }
-                .prefix(3)
-            let promotedIDs = Set(promoted.map(\.id))
-            zombies.append(contentsOf: promoted)
-            suspects.removeAll { promotedIDs.contains($0.id) }
-        }
+        promoteEmergencySuspects(
+            &suspects, to: &zombies, state: emergencyState, config: config
+        )
 
         // Sort: most obvious kill candidates first
         // Zombies: longest runtime first (most obviously dead), then highest memory (most waste)
@@ -774,9 +771,9 @@ class ProcessMonitor: ObservableObject {
         }
     }
 
-    private func scheduleTimer() {
+    private func scheduleTimer(emergencyEnabled: Bool? = nil) {
         timer?.invalidate()
-        let interval = effectiveScanInterval
+        let interval = scanInterval(emergencyEnabled: emergencyEnabled)
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.scan()
@@ -787,8 +784,12 @@ class ProcessMonitor: ObservableObject {
     /// Effective scan cadence. Tightens automatically while in elevated /
     /// emergency state (issue #6).
     var effectiveScanInterval: TimeInterval {
+        scanInterval(emergencyEnabled: nil)
+    }
+
+    private func scanInterval(emergencyEnabled: Bool?) -> TimeInterval {
         guard let config else { return 30 }
-        guard config.emergencyModeEnabled else { return config.scanInterval }
+        guard emergencyEnabled ?? config.emergencyModeEnabled else { return config.scanInterval }
         switch emergencyState {
         case .normal:
             return config.scanInterval
@@ -817,8 +818,28 @@ class ProcessMonitor: ObservableObject {
 
     // MARK: - Emergency state
 
+    /// Closes the "Emergency entered" line in the log. No notification, the user just did this.
+    private func logEmergencyTurnedOff() {
+        guard let enteredAt = emergencyEnteredAt else { return }
+        sessionLog.log(
+            .emergencyExited,
+            "Emergency Mode turned off after \(Int(Date().timeIntervalSince(enteredAt)))s: \(emergencyKillCount) killed, \(emergencyThrottledCount) throttled"
+        )
+    }
+
+    private func resetEmergencyState() {
+        // Invalidate queued alerts even if the user immediately enables the mode again.
+        emergencySession = UUID()
+        lastHighSeenAt = nil
+        emergencyEnteredAt = nil
+        emergencyKillCount = 0
+        emergencyFreedMemoryMB = 0
+        emergencyThrottledCount = 0
+        emergencyState = .normal
+    }
+
     private func updateEmergencyState(from snapshot: SystemPressureSnapshot) {
-        guard let config else { return }
+        guard let config, config.emergencyModeEnabled else { return }
         // Build a deriver from live config. Struct is cheap — no need to cache.
         let deriver = EmergencyStateDeriver(
             ncpu: snapshot.ncpu,
@@ -857,6 +878,7 @@ class ProcessMonitor: ObservableObject {
         snapshot: SystemPressureSnapshot
     ) {
         let decision = EmergencyNotificationBatcher.onStateTransition(from: from, to: to)
+        let session = emergencySession
 
         // Track emergency periods for the "exit summary" notification.
         if decision.sendEntryAlert {
@@ -868,7 +890,8 @@ class ProcessMonitor: ObservableObject {
                 .emergencyEntered,
                 "Emergency entered (loadFactor \(String(format: "%.2f", snapshot.loadFactor)), level \(snapshot.level))"
             )
-            Task { [notificationService] in
+            Task { [weak self, notificationService] in
+                guard self?.emergencySession == session else { return }
                 await notificationService.sendEmergencyEnteredAlert(snapshot: snapshot)
             }
         } else if decision.sendExitAlert {
@@ -885,7 +908,8 @@ class ProcessMonitor: ObservableObject {
             emergencyKillCount = 0
             emergencyFreedMemoryMB = 0
             emergencyThrottledCount = 0
-            Task { [notificationService] in
+            Task { [weak self, notificationService] in
+                guard self?.emergencySession == session else { return }
                 await notificationService.sendEmergencyExitedSummary(
                     duration: duration,
                     killedCount: killed,
@@ -899,12 +923,56 @@ class ProcessMonitor: ObservableObject {
         scheduleTimer()
     }
 
+    private func withdrawEmergencyPromotions() {
+        guard !emergencyPromotions.isEmpty else { return }
+        let withdrawn = zombieProcesses.filter { emergencyPromotions.contains($0.pid) }
+        zombieProcesses.removeAll { emergencyPromotions.contains($0.pid) }
+        suspectProcesses.append(contentsOf: withdrawn)
+        for pid in emergencyPromotions {
+            pendingKills.removeValue(forKey: pid)
+            notifiedZombiePIDs.remove(pid)
+        }
+        emergencyPromotions.removeAll()
+    }
+
+    func promoteEmergencySuspects(
+        _ suspects: inout [DevProcess],
+        to zombies: inout [DevProcess],
+        state: EmergencyState,
+        config: WatchdogConfig
+    ) {
+        emergencyPromotions.removeAll()
+        // Emergency triage: promote the three most resource-heavy suspects
+        // (by CPU·RSS score) to zombies. Point of emergency mode is to be
+        // aggressive — normally-protected warn-bucket processes get killed.
+        if config.emergencyModeEnabled, state == .emergency, !suspects.isEmpty {
+            let minAge = config.emergencyMinAgeSeconds
+            let ageFilteredSuspects = suspects.filter { p in
+                // Only promote processes older than minAge.
+                // If runtime is unknown (no startTime and no startTimestamp), treat as old.
+                guard let rt = p.runtime else { return true }
+                return rt >= minAge
+            }
+            let promoted = ageFilteredSuspects
+                .sorted { emergencyScore($0) > emergencyScore($1) }
+                .prefix(3)
+            let promotedIDs = Set(promoted.map(\.id))
+            zombies.append(contentsOf: promoted)
+            suspects.removeAll { promotedIDs.contains($0.id) }
+            emergencyPromotions = promotedIDs
+        }
+    }
+
     private func emergencyScore(_ p: DevProcess) -> Double {
         return max(p.cpuPercent, 1.0) * max(p.memoryMB, 1.0)
     }
 
     private func handleAutoKill(zombies: [DevProcess], config: WatchdogConfig) async {
         let now = Date()
+
+        // Disabling the mode can withdraw promotions while the batch alert awaits.
+        let promotions = emergencyPromotions
+        var withdrawn: Set<Int32> = []
 
         // Find new zombies we haven't notified about yet
         let newZombiePIDs = Set(zombies.map(\.pid)).subtracting(notifiedZombiePIDs)
@@ -927,7 +995,8 @@ class ProcessMonitor: ObservableObject {
                 totalMemoryMB: totalMemory
             )
 
-            notifiedZombiePIDs.formUnion(newZombiePIDs)
+            withdrawn = promotions.subtracting(emergencyPromotions)
+            notifiedZombiePIDs.formUnion(newZombiePIDs.subtracting(withdrawn))
         }
 
         // Track grace period and kill when expired
@@ -940,7 +1009,7 @@ class ProcessMonitor: ObservableObject {
         // expires on the next pass.
         let graceNow = effectiveGracePeriod
 
-        for zombie in zombies {
+        for zombie in zombies where !withdrawn.contains(zombie.pid) {
             if let entry = pendingKills[zombie.pid] {
                 // Evaluate against the *current* effective grace, not the one
                 // snapshotted at first-seen time.
@@ -986,7 +1055,7 @@ class ProcessMonitor: ObservableObject {
         }
 
         // Clean up pending kills for processes that are no longer zombies
-        let zombiePIDs = Set(zombies.map(\.pid))
+        let zombiePIDs = Set(zombies.map(\.pid)).subtracting(withdrawn)
         pendingKills = pendingKills.filter { zombiePIDs.contains($0.key) }
         notifiedZombiePIDs = notifiedZombiePIDs.intersection(zombiePIDs)
     }
