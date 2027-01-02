@@ -65,8 +65,10 @@ Process detected
 
 When system load spikes above your configured threshold, DevWatchdog enters **Emergency Mode** and tightens the kill criteria automatically. Suspects with high CPU or RSS get killed faster; whitelisted processes remain protected.
 
-- Trigger: 5-minute load average crosses `emergencyLoadFactor × CPU-count` (default 1.5×)
-- Behaviour: grace period shrinks, `maxRuntime` thresholds compress, `emergencyMinAgeSeconds` prevents killing fresh processes
+Emergency Mode is on by default, and while it is active, DevWatchdog also terminates up to three busy developer processes per scan without a grace period, even if you are using them. If you do not want that, turn it off in the settings.
+
+- Trigger: critical memory or swap pressure, or a 1-minute load average above `emergencyLoadFactor × CPU-count` (default 2.0×)
+- Behaviour: scans every 3 seconds without a grace period, `emergencyMinAgeSeconds` (default 60 s) prevents killing fresh processes
 - Exits automatically when load returns to normal
 - Fully observable: every Emergency-triggered kill is tagged with its `KillTrigger`/`KillReason` in the session log
 
@@ -89,7 +91,7 @@ When system load spikes above your configured threshold, DevWatchdog enters **Em
 ### Orphan-First Detection
 - **Primary signal**: `isOrphan` (PPID=1) — parent is dead, nobody manages this process
 - **Secondary signal**: `maxRuntime` exceeded — process-type-specific hard kill limits
-- **Safety**: Whitelisted processes are always protected. 30s grace period before every auto-kill.
+- **Safety**: Whitelisted processes are always protected. 30s grace period before every auto-kill, none during Emergency Mode.
 
 ### Process-Type-Specific Timeouts
 
@@ -153,16 +155,16 @@ Instead of 73 individual alerts:
 ### Download (Recommended)
 
 1. Go to [Releases](https://github.com/Kanevry/DevWatchdog/releases/latest)
-2. Download `DevWatchdog-<version>.dmg`
-3. Open the DMG and drag **DevWatchdog** to the **Applications** folder
-4. Launch DevWatchdog — it appears in your menu bar
+2. Download `DevWatchdog-<version>.zip`
+3. Quit DevWatchdog if it is running, unzip the file and move **DevWatchdog** to the **Applications** folder
+4. Launch DevWatchdog. It appears in your menu bar
 
-> **Gatekeeper on first launch.** The DMG is signed with a Developer ID but is **not notarized yet**, so macOS will show a warning the first time you open the app. Two options:
+> **Gatekeeper on first launch.** The app is **not signed with a Developer ID and not notarized**, so macOS blocks it the first time. Two options:
 >
-> - **Right-click → Open** in the Applications folder, then confirm "Open" in the dialog. macOS remembers the choice.
-> - Or, from Terminal: `xattr -d com.apple.quarantine /Applications/DevWatchdog.app`
+> - Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+> - Or, from Terminal: `xattr -dr com.apple.quarantine /Applications/DevWatchdog.app`
 >
-> After that, DevWatchdog launches normally. You can verify the signature yourself: `codesign -dv --verbose=4 /Applications/DevWatchdog.app` should show `Developer ID Application: Bernhard Goetzendorfer (G3QZ66475M)`.
+> Only do this for a file you downloaded from this project's Releases page. Each release lists the SHA-256 of its file.
 
 ### Build from Source
 
@@ -174,6 +176,8 @@ cd DevWatchdog
 open DevWatchdog.xcodeproj
 # Press Cmd+R to build and run
 ```
+
+A Debug build does not watch any processes, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Or build from the command line:
 

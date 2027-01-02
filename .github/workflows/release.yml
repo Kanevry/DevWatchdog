@@ -57,6 +57,14 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             build
 
+      - name: Seal the app bundle
+        run: |
+          APP_PATH="build/Build/Products/Release/DevWatchdog.app"
+          # There is no Developer ID here. An ad-hoc signature still seals the bundle,
+          # without it Gatekeeper rejects the app as broken.
+          codesign --force --sign - "$APP_PATH"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+
       - name: Package .app as ZIP
         id: package
         env:
@@ -91,8 +99,11 @@ jobs:
             echo "## Installation"
             echo ""
             echo "1. Download \`DevWatchdog-${VERSION}.zip\` below"
-            echo "2. Unzip and move \`DevWatchdog.app\` to \`/Applications\`"
-            echo "3. First launch: right-click → Open (ad-hoc signed; Gatekeeper requires one-time approval)"
+            echo "2. Quit DevWatchdog if it is running"
+            echo "3. Unzip and move \`DevWatchdog.app\` to \`/Applications\`, replacing the old version"
+            echo "4. First launch: macOS blocks the app because it is not notarized. Open System Settings → Privacy & Security and click Open Anyway, or run \`xattr -dr com.apple.quarantine /Applications/DevWatchdog.app\`"
+            echo ""
+            echo "SHA-256 of the ZIP: \`$(shasum -a 256 "DevWatchdog-${VERSION}.zip" | cut -d' ' -f1)\`"
             echo ""
             echo "---"
             echo ""

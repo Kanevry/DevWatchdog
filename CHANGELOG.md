@@ -6,6 +6,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [3.3.1] - 2027-01-02
+
+**Please update from 3.3.0 or earlier.** Under heavy load, those versions could
+terminate developer processes you were still using, even with Emergency Mode
+turned off. They could also force-quit the wrong process if macOS had reused its
+process ID. Running the project's tests launched the app with the same effect.
+These three problems are fixed in 3.3.1. DevWatchdog still terminates processes
+that match a rule, the orphan limit or the maximum runtime, with or without
+Emergency Mode. Emergency Mode is on by default, and while it is active,
+DevWatchdog also terminates up to three busy developer processes per scan without
+a grace period, even if you are using them. If you do not want that, turn it off
+in the settings. The switch now works.
+
 ### Fixed
 
 - **Der Ausschalter für den Emergency Mode wirkt jetzt ganz.** Bisher änderte er
